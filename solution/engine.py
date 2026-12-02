@@ -26,8 +26,8 @@ import torch.nn.functional as F
 from server import build_adapter_tar
 
 MODEL_ID = os.environ.get("SOUP_MODEL_ID", "Qwen/Qwen3-0.6B")
-MAX_PACKED_TOKENS = int(os.environ.get("SOUP_MAX_PACKED_TOKENS", "2048"))
-LOSS_CHUNK_TOKENS = int(os.environ.get("SOUP_LOSS_CHUNK_TOKENS", "512"))
+MAX_PACKED_TOKENS = int(os.environ.get("SOUP_MAX_PACKED_TOKENS", "3072"))
+LOSS_CHUNK_TOKENS = int(os.environ.get("SOUP_LOSS_CHUNK_TOKENS", "1024"))
 USE_GRAD_CKPT = os.environ.get("SOUP_GRAD_CKPT", "0") == "1"
 
 PROJ_TO_MODULE = {
@@ -74,13 +74,25 @@ class MultiLoraLinear(nn.Module):
         if not segs:
             return out
 
-        # Accumulate deltas into a fresh tensor to keep autograd graphs strictly isolated per job.
-        delta = torch.zeros_like(out)
+        # Segments are ordered by start; build output chunks without allocating zeros_like(out).
+        total_len = out.shape[1]
+        if len(segs) == 1 and segs[0].start == 0 and segs[0].end == total_len:
+            seg = segs[0]
+            lora_out = F.linear(F.linear(x.float(), seg.a_weight), seg.b_weight) * seg.scale
+            return out + lora_out.to(out.dtype)
+
+        chunks: List[torch.Tensor] = []
+        pos = 0
         for seg in segs:
+            if seg.start > pos:
+                chunks.append(out[:, pos:seg.start, :])
             x_slice = x[:, seg.start:seg.end, :].float()
             lora_out = F.linear(F.linear(x_slice, seg.a_weight), seg.b_weight) * seg.scale
-            delta[:, seg.start:seg.end, :] = lora_out.to(out.dtype)
-        return out + delta
+            chunks.append(out[:, seg.start:seg.end, :] + lora_out.to(out.dtype))
+            pos = seg.end
+        if pos < total_len:
+            chunks.append(out[:, pos:total_len, :])
+        return torch.cat(chunks, dim=1)
 
 
 def inject_multilora_wrappers(model: nn.Module) -> Dict[Tuple[int, str], Tuple[int, int]]:
@@ -405,6 +417,7 @@ class GpuWorker:
         # Chunked lm_head + cross-entropy loss per job span
         lm_head = self.model.lm_head
         total_loss = torch.zeros((), dtype=torch.float32, device=self.device)
+        pending_loss_tensors: List[Tuple[AdapterState, torch.Tensor]] = []
         for adapter, j_start, j_end, _ in job_spans:
             job_hidden = hidden[j_start:j_end]
             job_labels = labels[j_start:j_end]
@@ -419,10 +432,13 @@ class GpuWorker:
                 chunk_loss = F.cross_entropy(logits, chunk_labels, ignore_index=-100, reduction="sum")
                 job_loss_sum = job_loss_sum + chunk_loss
 
-            adapter.step_loss_sum += float(job_loss_sum.detach().item())
+            pending_loss_tensors.append((adapter, job_loss_sum.detach()))
             total_loss = total_loss + (job_loss_sum / float(adapter.step_total_ans_tokens))
 
         total_loss.backward()
+
+        for adapter, loss_t in pending_loss_tensors:
+            adapter.step_loss_sum += float(loss_t.item())
 
         # Step optimizers for any job that finished all micro-batches of its current step
         completed_adapters: List[AdapterState] = []
