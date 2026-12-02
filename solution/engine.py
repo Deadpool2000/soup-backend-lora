@@ -28,7 +28,7 @@ from server import build_adapter_tar
 MODEL_ID = os.environ.get("SOUP_MODEL_ID", "Qwen/Qwen3-0.6B")
 MAX_PACKED_TOKENS = int(os.environ.get("SOUP_MAX_PACKED_TOKENS", "2048"))
 LOSS_CHUNK_TOKENS = int(os.environ.get("SOUP_LOSS_CHUNK_TOKENS", "512"))
-USE_GRAD_CKPT = os.environ.get("SOUP_GRAD_CKPT", "1") == "1"
+USE_GRAD_CKPT = os.environ.get("SOUP_GRAD_CKPT", "0") == "1"
 
 PROJ_TO_MODULE = {
     "q_proj": "self_attn.q_proj",
@@ -131,6 +131,7 @@ class AdapterState:
     order: List[int] = field(default_factory=list)
     cursor: int = 0
     last_loss: Optional[float] = None
+    rng: Optional[random.Random] = None
 
     # Step accumulation state (when a job's step is split across micro-batches)
     step_examples: List[EncodedExample] = field(default_factory=list)
@@ -263,13 +264,15 @@ def export_adapter_tar(adapter: AdapterState) -> bytes:
     return build_adapter_tar(cfg_bytes, weights_bytes)
 
 
-def prepare_next_step(adapter: AdapterState, rng: random.Random) -> None:
-    """Populate adapter.step_examples for the next optimizer step."""
+def prepare_next_step(adapter: AdapterState) -> None:
+    """Populate adapter.step_examples for the next optimizer step using adapter's own RNG."""
     if adapter.step_examples:
         return
+    if adapter.rng is None:
+        adapter.rng = random.Random(adapter.seed)
     if adapter.cursor >= len(adapter.order):
         adapter.order = list(range(len(adapter.examples)))
-        rng.shuffle(adapter.order)
+        adapter.rng.shuffle(adapter.order)
         adapter.cursor = 0
         adapter.current_epoch += 1
 
@@ -532,10 +535,13 @@ class MultiLoraScheduler:
                 )
             )
 
+            has_fast = any(a.tier == "fast" for a in candidates)
             picked: List[Tuple[AdapterState, List[EncodedExample]]] = []
             used_tokens = 0
             for adapter in candidates:
-                prepare_next_step(adapter, rng)
+                if has_fast and adapter.tier != "fast":
+                    continue
+                prepare_next_step(adapter)
                 remaining = adapter.step_examples[adapter.step_cursor:]
                 if not remaining:
                     continue
