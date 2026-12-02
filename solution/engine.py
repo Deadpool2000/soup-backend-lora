@@ -26,8 +26,8 @@ import torch.nn.functional as F
 from server import build_adapter_tar
 
 MODEL_ID = os.environ.get("SOUP_MODEL_ID", "Qwen/Qwen3-0.6B")
-MAX_PACKED_TOKENS = int(os.environ.get("SOUP_MAX_PACKED_TOKENS", "3072"))
-LOSS_CHUNK_TOKENS = int(os.environ.get("SOUP_LOSS_CHUNK_TOKENS", "1024"))
+MAX_PACKED_TOKENS = int(os.environ.get("SOUP_MAX_PACKED_TOKENS", "2048"))
+LOSS_CHUNK_TOKENS = int(os.environ.get("SOUP_LOSS_CHUNK_TOKENS", "512"))
 USE_GRAD_CKPT = os.environ.get("SOUP_GRAD_CKPT", "0") == "1"
 
 PROJ_TO_MODULE = {
@@ -74,25 +74,13 @@ class MultiLoraLinear(nn.Module):
         if not segs:
             return out
 
-        # Segments are ordered by start; build output chunks without allocating zeros_like(out).
-        total_len = out.shape[1]
-        if len(segs) == 1 and segs[0].start == 0 and segs[0].end == total_len:
-            seg = segs[0]
-            lora_out = F.linear(F.linear(x.float(), seg.a_weight), seg.b_weight) * seg.scale
-            return out + lora_out.to(out.dtype)
-
-        chunks: List[torch.Tensor] = []
-        pos = 0
+        # Accumulate deltas into a fresh tensor to keep autograd graphs strictly isolated per job.
+        delta = torch.zeros_like(out)
         for seg in segs:
-            if seg.start > pos:
-                chunks.append(out[:, pos:seg.start, :])
             x_slice = x[:, seg.start:seg.end, :].float()
             lora_out = F.linear(F.linear(x_slice, seg.a_weight), seg.b_weight) * seg.scale
-            chunks.append(out[:, seg.start:seg.end, :] + lora_out.to(out.dtype))
-            pos = seg.end
-        if pos < total_len:
-            chunks.append(out[:, pos:total_len, :])
-        return torch.cat(chunks, dim=1)
+            delta[:, seg.start:seg.end, :] = lora_out.to(out.dtype)
+        return out + delta
 
 
 def inject_multilora_wrappers(model: nn.Module) -> Dict[Tuple[int, str], Tuple[int, int]]:
@@ -379,14 +367,20 @@ class GpuWorker:
         torch.cuda.synchronize(self.device)
 
     def run_loop(self, stop_event: threading.Event) -> None:
+        budget = MAX_PACKED_TOKENS
         while not stop_event.is_set():
-            batch = self.scheduler.acquire_batch(self.gpu_idx, MAX_PACKED_TOKENS, self.rng)
+            batch = self.scheduler.acquire_batch(self.gpu_idx, budget, self.rng)
             if not batch:
                 time.sleep(0.005)
                 continue
 
             try:
                 self._run_packed_step(batch)
+                budget = MAX_PACKED_TOKENS
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                budget = max(512, budget // 2)
+                self.scheduler.handle_batch_error(batch, f"OOM: reducing budget to {budget}")
             except Exception:
                 import traceback
                 # Never leave jobs stuck in_flight on unexpected error
@@ -602,7 +596,8 @@ class MultiLoraScheduler:
             )
 
         with self._lock:
-            for adapter, _ in batch:
+            for adapter, take in batch:
+                adapter.step_cursor = max(0, adapter.step_cursor - len(take))
                 adapter.in_flight = False
                 if adapter.job_id in done_ids:
                     self._adapters.pop(adapter.job_id, None)
@@ -620,7 +615,8 @@ class MultiLoraScheduler:
     ) -> None:
         print(f"[MultiLoraScheduler] batch error: {err}", flush=True)
         with self._lock:
-            for adapter, _ in batch:
+            for adapter, take in batch:
+                adapter.step_cursor = max(0, adapter.step_cursor - len(take))
                 adapter.in_flight = False
 
     def start(self, stop_event: threading.Event) -> List[threading.Thread]:
