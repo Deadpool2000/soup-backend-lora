@@ -223,7 +223,8 @@ def move_adapter_to_device(adapter: AdapterState, device: torch.device) -> None:
                     for k, v in st.items()
                 }
         old_group["params"] = new_params
-        adapter.optimizer.state = new_state
+        adapter.optimizer.state.clear()
+        adapter.optimizer.state.update(new_state)
 
     adapter.on_device = device
 
@@ -371,9 +372,10 @@ class GpuWorker:
 
             try:
                 self._run_packed_step(batch)
-            except Exception as e:
+            except Exception:
+                import traceback
                 # Never leave jobs stuck in_flight on unexpected error
-                self.scheduler.handle_batch_error(batch, repr(e))
+                self.scheduler.handle_batch_error(batch, traceback.format_exc())
 
     def _run_packed_step(self, batch: List[Tuple[AdapterState, List[EncodedExample]]]) -> None:
         for adapter, _ in batch:
