@@ -596,8 +596,7 @@ class MultiLoraScheduler:
             )
 
         with self._lock:
-            for adapter, take in batch:
-                adapter.step_cursor = max(0, adapter.step_cursor - len(take))
+            for adapter, _ in batch:
                 adapter.in_flight = False
                 if adapter.job_id in done_ids:
                     self._adapters.pop(adapter.job_id, None)
