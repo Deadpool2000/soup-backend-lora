@@ -27,6 +27,7 @@ from server import build_adapter_tar
 
 MODEL_ID = os.environ.get("SOUP_MODEL_ID", "Qwen/Qwen3-0.6B")
 MAX_PACKED_TOKENS = int(os.environ.get("SOUP_MAX_PACKED_TOKENS", "2048"))
+MAX_JOBS_PER_BATCH = int(os.environ.get("SOUP_MAX_JOBS_PER_BATCH", "8"))
 LOSS_CHUNK_TOKENS = int(os.environ.get("SOUP_LOSS_CHUNK_TOKENS", "512"))
 USE_GRAD_CKPT = os.environ.get("SOUP_GRAD_CKPT", "0") == "1"
 
@@ -74,12 +75,15 @@ class MultiLoraLinear(nn.Module):
         if not segs:
             return out
 
-        # Accumulate deltas into a fresh tensor to keep autograd graphs strictly isolated per job.
+        # Accumulate deltas in fp16/base dtype to use T4 Tensor Cores while master weights stay fp32.
+        dt = out.dtype
         delta = torch.zeros_like(out)
         for seg in segs:
-            x_slice = x[:, seg.start:seg.end, :].float()
-            lora_out = F.linear(F.linear(x_slice, seg.a_weight), seg.b_weight) * seg.scale
-            delta[:, seg.start:seg.end, :] = lora_out.to(out.dtype)
+            x_slice = x[:, seg.start:seg.end, :]
+            a_w = seg.a_weight.to(dt)
+            b_w = seg.b_weight.to(dt)
+            lora_out = F.linear(F.linear(x_slice, a_w), b_w) * seg.scale
+            delta[:, seg.start:seg.end, :] = lora_out
         return out + delta
 
 
@@ -357,6 +361,12 @@ class GpuWorker:
 
         self.layer_dims = inject_multilora_wrappers(self.model)
         self.num_layers = len(self.model.model.layers)
+        neg_inf = torch.finfo(self.dtype).min
+        self.neg_inf = neg_inf
+        self.causal_template = torch.triu(
+            torch.full((MAX_PACKED_TOKENS, MAX_PACKED_TOKENS), neg_inf, dtype=self.dtype, device=self.device),
+            diagonal=1,
+        )
         self._warmup()
 
     def _warmup(self) -> None:
@@ -457,17 +467,18 @@ class GpuWorker:
         batch: List[Tuple[AdapterState, List[EncodedExample]]],
         total_len: int,
     ) -> torch.Tensor:
-        neg_inf = torch.finfo(self.dtype).min
-        mask = torch.full((1, 1, total_len, total_len), neg_inf, dtype=self.dtype, device=self.device)
+        mask = torch.full((1, 1, total_len, total_len), self.neg_inf, dtype=self.dtype, device=self.device)
         cur = 0
         for _, exs in batch:
             for ex in exs:
                 L = len(ex.input_ids)
-                causal = torch.triu(
-                    torch.full((L, L), neg_inf, dtype=self.dtype, device=self.device),
-                    diagonal=1,
-                )
-                mask[0, 0, cur:cur + L, cur:cur + L] = causal
+                if L <= MAX_PACKED_TOKENS:
+                    mask[0, 0, cur:cur + L, cur:cur + L] = self.causal_template[:L, :L]
+                else:
+                    mask[0, 0, cur:cur + L, cur:cur + L] = torch.triu(
+                        torch.full((L, L), self.neg_inf, dtype=self.dtype, device=self.device),
+                        diagonal=1,
+                    )
                 cur += L
         return mask
 
@@ -572,7 +583,7 @@ class MultiLoraScheduler:
                     if adapter.done_steps == 0 and adapter.step_cursor == len(take):
                         self.store.update_job(adapter.job_id, status="running")
 
-                if used_tokens >= token_budget:
+                if used_tokens >= token_budget or len(picked) >= MAX_JOBS_PER_BATCH:
                     break
 
             return picked
